@@ -658,15 +658,44 @@ def dub(srt_path: Path | str, video: Path | str, out_path: Path | str, *,
             futs = {ex.submit(synth_edge, units[i]["text"], paths[i], edge_voice): i
                     for i in todo}
             done = len(units) - len(todo)
+            failed: list[tuple[int, str]] = []
             for fut in as_completed(futs):
                 job.check()
                 i = futs[fut]
                 err = fut.result()
                 if err:
-                    raise RuntimeError(f"第 {i + 1} 段微软配音失败: {err}")
+                    failed.append((i, err))
+                    continue
                 done += 1
                 if progress_cb:
                     progress_cb(done, len(units))
+            # 微软偶尔会在一批里限流（429）。以前任何一句失败就整条任务报错，
+            # 2719 句的片子跑了几小时会全白费。现在把失败句留到最后、降并发串行补；
+            # 失败面很大（网络或微软服务真的挂了）才直接报错。
+            if failed:
+                if len(failed) > max(20, len(todo) // 10):
+                    i, err = failed[0]
+                    raise RuntimeError(
+                        f"微软配音大面积失败（{len(failed)}/{len(todo)} 句），"
+                        f"多半是网络或微软服务限流。第一句：{err}")
+                for attempt in range(2):
+                    if not failed:
+                        break
+                    time.sleep(20.0 * (attempt + 1))
+                    still: list[tuple[int, str]] = []
+                    for i, err in failed:
+                        job.check()
+                        err2 = synth_edge(units[i]["text"], paths[i], edge_voice)
+                        if err2:
+                            still.append((i, err2))
+                        else:
+                            done += 1
+                            if progress_cb:
+                                progress_cb(done, len(units))
+                    failed = still
+                if failed:
+                    i, err = failed[0]
+                    raise RuntimeError(f"第 {i + 1} 段微软配音失败: {err}")
         elif clone_local:
             # 本机复刻（IndexTTS-2.5）：模型加载一次要十几秒，所以**整批一次跑完** ——
             # 一句起一个进程会慢到没法用。参考音就是原说话人的那一小段。

@@ -36,7 +36,7 @@ from job import Job, Cancelled, guard as guard_processes, no_window_kwargs
 from pipeline import run_pipeline
 from pipeline import probe_info as pipeline_probe_info
 
-APP_VERSION = "6.68"
+APP_VERSION = "6.69"
 
 
 def _base_dir() -> Path:
@@ -1481,6 +1481,9 @@ def _apply_window_icon(title: str = APP_TITLE, ico: Path = APP_ICON_ICO, timeout
 
 
 def main():
+    # 版本号要在所有启动方式之前登记：WinUI 走 --rpc 分支时以前会漏掉，
+    # 客户诊断报告第一行就成了「v(未记录)」（2026-12-05 客户报告）。
+    diag.start_session(APP_VERSION)
     # 以「后端」身份启动：给 WinUI 3 前端当 JSON-RPC 服务（见 winui_backend.py）。
     # 打包出来的这个 exe 里已经带着整套逻辑（流水线/引擎/配音/更新器），
     # 所以 WinUI 版直接拉它当后端就行，不必再随包带一份 Python。
@@ -1499,7 +1502,6 @@ def main():
 
     diag.install_hooks()
     diag.write(f"进程守卫（关闭时清理子进程树）: {'已启用' if guard_processes() else '未启用'}", "boot")
-    diag.start_session(APP_VERSION)
     try:
         import updater
         updater.log_last_update_problem(APP_VERSION)

@@ -1,7 +1,7 @@
 {
-  "version": "6.68",
-  "sha256": "4f0994946b83307f1b4edd504af4499f933f49cd3f652117babc3ea90200be2b",
-  "notes": "快速模式：连不上 Google 机翻时几秒内报错并提示检查代理，不再卡几小时；Google 机翻改走设置里的代理（以前只认系统代理）；机翻过程显示进度，连续失败会自动停止。",
-  "published": "2026-12-05",
-  "url": "https://github.com/Ker0el/StarryVT/releases/latest/download/StarryVT-Setup_v6.68.exe"
+  "version": "6.69",
+  "sha256": "c3409839d9b6f3a5aaad7dbb0e6c7385789e70f42765852650ea9b866b9170d5",
+  "notes": "快速模式：Google 机翻改批量请求，速度更快、更不容易触发限流；Google 429 或连不上时自动改用必应翻译；失败原因写入日志；微软配音个别句子失败会自动降并发补录，不再让整条任务白跑。",
+  "published": "2026-12-06",
+  "url": "https://github.com/Ker0el/StarryVT/releases/latest/download/StarryVT-Setup_v6.69.exe"
 }

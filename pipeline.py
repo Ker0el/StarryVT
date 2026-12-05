@@ -128,23 +128,70 @@ SPAN = {"download": (0, 8), "translate": (8, 55), "dub": (55, 85), "burn": (85, 
 #: 快速模式：不分离 + Google 机翻 + 微软 edge-tts（2026-10-28 用户定）
 _GOOGLE_URL = "https://translate.googleapis.com/translate_a/single"
 
+#: Google 批量接口（2026-12-05 客户 429 后改）。
+#: `translate_a/t` 一次可以带多个 q，返回顺序与 q 一一对应；实测一次 1000 条约 3.5 秒。
+#: 以前一条一个请求（客户那部片子 2719 条），Google 按出口 IP 限流直接 429，
+#: 整条流水线要么空转几小时、要么一条都翻不出来。
+_GOOGLE_BATCH_HOSTS = (
+    "translate.googleapis.com",
+    "translate.google.com",
+    "clients5.google.com",          # Chrome 翻译组件用的前端，限流桶可能不同
+)
+_GOOGLE_BATCH_PATH = "/translate_a/t?client=dict-chrome-ex&sl=auto&tl=zh-CN"
+_GOOGLE_BATCH_MAX_ITEMS = 100
+_GOOGLE_BATCH_MAX_CHARS = 6000
+_GOOGLE_BATCH_WORKERS = 3
+_GOOGLE_BATCH_TIMEOUT = 20.0
+
+#: 必应翻译（免费网页接口）：Google 被限流 / 不通时的备选。
+#: 国内可以直连；一次把 40 行用换行拼起来发，返回也按行（实测 50 行/请求正常）。
+_BING_PAGES = ("https://cn.bing.com/translator", "https://www.bing.com/translator")
+_BING_MAX_ITEMS = 40
+_BING_MAX_CHARS = 1500
+_BING_WORKERS = 2
+_BING_TIMEOUT = 25.0
+
+_MT_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+          "(KHTML, like Gecko) Chrome/131.0 Safari/537.36 Edg/131.0")
+
+#: 连续失败这么多批就收手 —— 出口被限流时继续发只会让情况更糟。
+_MT_FAIL_STREAK = 6
+_RETRY_DELAYS = (0.0, 2.0, 5.0)
+
+
+def _http_status(e: BaseException) -> int:
+    code = getattr(e, "code", 0)
+    try:
+        return int(code)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _err_text(e: BaseException) -> str:
+    code = _http_status(e)
+    if code == 429:
+        return "HTTP 429（请求过多，出口 IP 被 Google 限流）"
+    name = type(e).__name__
+    return f"{name} HTTP {code}: {e}" if code else f"{name}: {e}"
+
+
+def _log_mt(line: str) -> None:
+    try:
+        import diag
+        diag.write(line, "translate")
+    except Exception:  # noqa: BLE001 - 日志写不了不影响翻译
+        pass
+
 
 def _is_fast(params: dict) -> bool:
     """设置里的「翻译模式」是不是快速模式"""
     return str(params.get("mode") or "standard").strip().lower() == "fast"
 
 
-#: 批量机翻：连续这么多条失败就收手。8 路并发下约 3 轮，线真正不通时
-#: 几十秒内结束；不会像 2026-12-05 那个客户一样空转几个小时。
-_GOOGLE_FAIL_STREAK = 24
-
-
 def _google_one(text: str, opener=None, timeout: float = 8.0) -> str:
     """单条 Google 机翻（gtx 非官方接口）。失败返回空串。
 
-    opener 由 _google_transport 统一给出（走设置里探测到的代理）。
-    **不能**直接 urllib.request.urlopen：那只认 Windows 系统代理，
-    设置里填的代理不生效 —— 2026-12-05 快速模式卡死的直接原因。
+    保留给逐条兜底与老测试；批量走 _google_post。
     """
     import urllib.parse
     import urllib.request
@@ -163,15 +210,69 @@ def _google_one(text: str, opener=None, timeout: float = 8.0) -> str:
     return ""
 
 
-def _google_transport(params: dict):
-    """开工前先确认 Google 机翻能不能通。返回 (opener, 失败说明)。
+def _google_parse(data, n: int) -> list[str]:
+    """解析 translate_a/t 的返回：[[译文, 语言], …]，条数必须对得上。"""
+    if not isinstance(data, list) or len(data) != n:
+        got = len(data) if isinstance(data, list) else type(data).__name__
+        raise ValueError(f"Google 返回 {got} 条，期望 {n} 条")
+    out: list[str] = []
+    for item in data:
+        if isinstance(item, list) and item and isinstance(item[0], str):
+            out.append(item[0])
+        elif isinstance(item, str):
+            out.append(item)
+        else:
+            raise ValueError("Google 返回结构不认识")
+    return out
 
-    2026-12-05 客户报障：快速模式「卡住」近 5 小时。2719 条每条撞满
-    4 次 × 12 秒超时，界面上只有一行不动的「Google 机翻 2719 条…」。
-    先发一条探测请求，几秒内就能把真实原因报出来（代理 / 网络），
-    而不是让几千条排队等超时。
+
+def _google_post(texts: list[str], opener, host: str | None = None,
+                 timeout: float = _GOOGLE_BATCH_TIMEOUT) -> list[str]:
+    """一次带多个 q 的批量机翻；返回与 texts 等长的译文，失败抛异常。"""
+    import urllib.parse
+    import urllib.request
+    body = urllib.parse.urlencode(
+        [("q", t.replace("\n", " ")) for t in texts]).encode("utf-8")
+    hosts = (host,) if host else _GOOGLE_BATCH_HOSTS
+    last: BaseException | None = None
+    for h in hosts:
+        # 生产环境是裸域名（https）；测试里允许直接给 http://127.0.0.1:端口
+        base = h if h.startswith(("http://", "https://")) else f"https://{h}"
+        url = f"{base}{_GOOGLE_BATCH_PATH}"
+        req = urllib.request.Request(url, data=body, headers={
+            "User-Agent": _MT_UA,
+            "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
+        })
+        try:
+            with opener.open(req, timeout=timeout) as r:
+                data = json.loads(r.read().decode("utf-8"))
+            return _google_parse(data, len(texts))
+        except Exception as e:  # noqa: BLE001 - 换下一个域名
+            last = e
+    raise last or RuntimeError("Google 批量机翻没有返回")
+
+
+def _google_chunks(texts: list[str]):
+    """按条数 / 字符数切批（控制并发与单次请求体）"""
+    chunk: list[int] = []
+    size = 0
+    for i, t in enumerate(texts):
+        if chunk and (len(chunk) >= _GOOGLE_BATCH_MAX_ITEMS
+                      or size + len(t) > _GOOGLE_BATCH_MAX_CHARS):
+            yield chunk
+            chunk, size = [], 0
+        chunk.append(i)
+        size += len(t)
+    if chunk:
+        yield chunk
+
+
+def _google_transport(params: dict):
+    """探测 Google 批量接口通不通。返回 (opener, 失败说明)。
+
+    必须用和正式翻译相同的 POST 批量接口来探：2026-12-05 客户代理出口被
+    Google 限流，gtx 单条探测 429，以前那种「探测能过、批量全挂」就是这么来的。
     """
-    probe = f"{_GOOGLE_URL}?client=gtx&sl=auto&tl=zh-CN&dt=t&q=hello"
     routes: list[tuple[bool, str]] = []
     proxy = mirrors.effective_proxy(params)
     if proxy:
@@ -181,66 +282,333 @@ def _google_transport(params: dict):
     for direct, label in routes:
         op = mirrors.opener(params, direct=direct)
         try:
-            with op.open(probe, timeout=6.0) as r:
-                json.loads(r.read().decode("utf-8"))
-            return op, ""
+            got = _google_post(["hello"], op, timeout=8.0)
+            if got and got[0].strip():
+                return op, ""
+            tried.append(f"{label}：返回为空")
         except Exception as e:  # noqa: BLE001 - 换下一条路线
-            tried.append(f"{label}：{type(e).__name__}: {e}")
+            tried.append(f"{label}：{_err_text(e)}")
+            _log_mt(f"Google 机翻探测失败（{label}）：{_err_text(e)}")
     return None, "；".join(tried)
+
+
+def _bing_opener(params: dict, direct: bool):
+    """必应要带 cookie（页面取 token、随即 POST），所以单独建一个 opener。"""
+    import http.cookiejar
+    import urllib.request
+    proxy = "" if direct else mirrors.effective_proxy(params or {})
+    ph = urllib.request.ProxyHandler(
+        {"http": proxy, "https": proxy} if proxy else {})
+    return urllib.request.build_opener(
+        ph, urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+
+
+def _bing_creds(opener) -> dict:
+    """从必应翻译页取 IG / IID / token；token 会过期，失败时重取。"""
+    import urllib.request
+    last: BaseException | None = None
+    for page in _BING_PAGES:
+        try:
+            req = urllib.request.Request(page, headers={"User-Agent": _MT_UA})
+            with opener.open(req, timeout=10.0) as r:
+                html = r.read().decode("utf-8", "replace")
+            ig = re.search(r'IG:"([0-9A-Fa-f]+)"', html)
+            iid = re.search(r'data-iid="([^"]+)"', html)
+            mt = re.search(
+                r'params_AbusePreventionHelper\s*=\s*\[(\d+),"([^"]+)"', html)
+            if not (ig and iid and mt):
+                last = RuntimeError(f"{page} 页面里没找到 IG/IID/token")
+                continue
+            return {"host": page.split("/")[2], "ig": ig.group(1),
+                    "iid": iid.group(1), "key": mt.group(1),
+                    "token": mt.group(2)}
+        except Exception as e:  # noqa: BLE001 - 换下一个入口
+            last = e
+    raise last or RuntimeError("必应翻译页打不开")
+
+
+def _bing_post(opener, creds: dict, texts: list[str],
+               timeout: float = _BING_TIMEOUT) -> list[str]:
+    """一次翻一批：多行用换行拼成一段，返回再按行拆开。"""
+    import urllib.parse
+    import urllib.request
+    host = creds.get("host") or "cn.bing.com"
+    url = (f"https://{host}/ttranslatev3?isVertical=1"
+           f"&&IG={creds['ig']}&IID={creds['iid']}")
+    body = urllib.parse.urlencode({
+        "fromLang": "auto-detect",
+        "to": "zh-Hans",
+        "token": creds["token"],
+        "key": creds["key"],
+        "text": "\n".join(t.replace("\n", " ") for t in texts),
+    }).encode("utf-8")
+    req = urllib.request.Request(url, data=body, headers={
+        "User-Agent": _MT_UA,
+        "Content-Type": "application/x-www-form-urlencoded",
+        "Referer": f"https://{host}/translator",
+        "Origin": f"https://{host}",
+        "Accept": "application/json",
+    })
+    with opener.open(req, timeout=timeout) as r:
+        data = json.loads(r.read().decode("utf-8"))
+    if not isinstance(data, list) or not data or not isinstance(data[0], dict):
+        raise ValueError("必应返回结构不认识")
+    outs = data[0].get("translations") or []
+    text = str((outs[0] or {}).get("text") or "") if outs else ""
+    if not text:
+        raise ValueError("必应返回空译文")
+    if len(texts) == 1:
+        return [text]
+    lines = text.split("\n")
+    if len(lines) != len(texts):
+        raise ValueError(f"必应返回 {len(lines)} 行，期望 {len(texts)} 行")
+    return lines
+
+
+def _bing_transport(params: dict):
+    """探测必应翻译（先直连，再代理）。返回 (backend, 失败说明)。"""
+    tried: list[str] = []
+    proxy = mirrors.effective_proxy(params)
+    routes = [(True, "直连")]
+    if proxy:
+        routes.append((False, f"代理 {proxy}"))
+    for direct, label in routes:
+        op = _bing_opener(params, direct)
+        try:
+            creds = _bing_creds(op)
+            got = _bing_post(op, creds, ["hello"])
+            if got and got[0].strip():
+                return {"kind": "bing", "opener": op, "creds": creds,
+                        "label": f"必应翻译（{label}）"}, ""
+            tried.append(f"{label}：返回为空")
+        except Exception as e:  # noqa: BLE001 - 换下一条路线
+            tried.append(f"{label}：{_err_text(e)}")
+            _log_mt(f"必应翻译探测失败（{label}）：{_err_text(e)}")
+    return None, "；".join(tried)
+
+
+def _mt_transport(params: dict):
+    """挑一个能用的免费机翻通道：Google 批量优先，不行退必应。
+
+    返回 backend；两条都不通时抛 RuntimeError，消息里带真实原因（含 HTTP 码）。
+    """
+    op, gerr = _google_transport(params)
+    if op is not None:
+        return {"kind": "google", "opener": op, "label": "Google 机翻"}
+    backend, berr = _bing_transport(params)
+    if backend is not None:
+        _log_mt(f"Google 机翻不通（{gerr}）；已自动改用必应翻译")
+        return backend
+    raise RuntimeError(
+        "快速模式：两个免费机翻通道都连不上，没法开始翻译。\n"
+        f"· Google：{gerr}\n"
+        f"· 必应：{berr}\n"
+        "如果 Google 那条写着「HTTP 429」，说明代理的出口 IP 被 Google 限流了 —— "
+        "在代理软件里换一个节点（出口 IP 变了就能恢复），"
+        "或者把翻译模式改成「标准模式」。")
+
+
+def _bing_chunks(texts: list[str]):
+    chunk: list[int] = []
+    size = 0
+    for i, t in enumerate(texts):
+        if chunk and (len(chunk) >= _BING_MAX_ITEMS
+                      or size + len(t) > _BING_MAX_CHARS):
+            yield chunk
+            chunk, size = [], 0
+        chunk.append(i)
+        size += len(t)
+    if chunk:
+        yield chunk
+
+
+def _run_batches(texts: list[str], job: Job, report, frac_from: float,
+                 frac_to: float, *, chunks, workers: int, label: str,
+                 fetch, split_on_server_error: bool = True,
+                 retry_429: bool = False):
+    """通用批量翻译驱动。返回 (译文, 没返回的下标, 是否熔断)。
+
+    - 网络错误按 _RETRY_DELAYS 重试；服务器给了状态码就不再重发（重发没意义）；
+    - 连续 _MT_FAIL_STREAK 个**顶层批次**失败就收手 —— 只有顶层计数，避免
+      一条坏字幕把整条通道熔断；
+    - 4xx/5xx 把这一批拆半重发（限 2 层）；429 不拆（拆了只会发更多请求）；
+    - 进度每 200 条报一次，界面不会长时间停在同一个数上。
+    """
+    total = len(texts)
+    zh = list(texts)
+    pending = set(range(total))
+    stop = threading.Event()
+    lock = threading.Lock()
+    streak = [0]
+    tripped = [False]
+    done = [0]
+    last_err = [""]
+    chunk_list = list(chunks)
+
+    def _ok(idxs, outs):
+        with lock:
+            streak[0] = 0
+            for i, t in zip(idxs, outs):
+                if t:
+                    zh[i] = t
+                    pending.discard(i)
+            done[0] += len(idxs)
+
+    def _fail():
+        with lock:
+            streak[0] += 1
+            if streak[0] >= _MT_FAIL_STREAK:
+                tripped[0] = True
+                stop.set()
+
+    def _run(idxs, depth: int = 0) -> None:
+        if stop.is_set():
+            return
+        last: BaseException | None = None
+        for attempt, delay in enumerate(_RETRY_DELAYS):
+            if delay:
+                time.sleep(delay)
+            if stop.is_set():
+                return
+            try:
+                outs = fetch(idxs)
+                if len(outs) != len(idxs):
+                    raise ValueError(f"返回 {len(outs)} 条，期望 {len(idxs)} 条")
+                _ok(idxs, outs)
+                return
+            except Cancelled:
+                raise
+            except Exception as e:  # noqa: BLE001 - 重试 / 拆分 / 放弃
+                last = e
+                with lock:
+                    last_err[0] = _err_text(e)
+                code = _http_status(e)
+                # 限流：必应退一步再试一次；Google 直接放弃，尽快切备选通道
+                if code == 429 and retry_429 and attempt == 0:
+                    time.sleep(8.0)
+                    continue
+                # 服务器有响应：重发同样的内容没意义，直接进拆分/放弃
+                if code:
+                    break
+        _fail()
+        code = _http_status(last) if last is not None else 0
+        retryable = (isinstance(last, ValueError)
+                     or (split_on_server_error and 400 <= code < 600 and code != 429))
+        # 大块最多拆两层（防止整条通道挂了时请求爆炸）；小块允许拆到单条，
+        # 否则一条坏字幕会把它旁边的好句子一起丢掉。
+        if (len(idxs) > 1 and (depth < 2 or len(idxs) <= 8)
+                and retryable and not stop.is_set()):
+            mid = len(idxs) // 2
+            _run(idxs[:mid], depth + 1)
+            _run(idxs[mid:], depth + 1)
+
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+        futs = []
+        for idxs in chunk_list:
+            if stop.is_set():
+                break
+            job.check()
+            futs.append(pool.submit(_run, idxs))
+        for fut in futs:
+            try:
+                fut.result()
+            except Cancelled:
+                stop.set()
+                for f in futs:
+                    f.cancel()
+                raise
+            with lock:
+                nd = done[0]
+            if total >= 200 and nd:
+                report("translate",
+                       _map("translate",
+                            frac_from + (frac_to - frac_from) * nd / total),
+                       f"快速模式：{label} {min(nd, total)}/{total} 条…")
+
+    if tripped[0]:
+        _log_mt(f"{label}连续失败 {_MT_FAIL_STREAK} 批，已停下：{last_err[0]}")
+    return zh, sorted(pending), tripped[0]
 
 
 def _google_batch(texts: list[str], opener, job: Job, report,
                   frac_from: float = 0.45, frac_to: float = 1.0):
-    """批量机翻。返回 (译文, 没返回的下标, 是否连续失败熔断)。
+    """Google 批量机翻。返回 (译文, 没返回的下标, 是否熔断)。"""
+    return _run_batches(
+        texts, job, report, frac_from, frac_to,
+        chunks=_google_chunks(texts),
+        workers=_GOOGLE_BATCH_WORKERS,
+        label="Google 机翻",
+        fetch=lambda idxs: _google_post([texts[i] for i in idxs], opener),
+    )
 
-    - 连续 _GOOGLE_FAIL_STREAK 条失败 → 立即收手，排队中的任务直接跳过；
-    - 每 200 条报一次进度，界面不会长时间停在同一个数上。
+
+def _bing_batch(texts: list[str], backend: dict, job: Job, report,
+                frac_from: float = 0.45, frac_to: float = 1.0):
+    """必应批量机翻。返回 (译文, 没返回的下标, 是否熔断)。"""
+    state = {"creds": dict(backend["creds"])}
+    opener = backend["opener"]
+
+    def _fetch(idxs):
+        try:
+            return _bing_post(opener, state["creds"], [texts[i] for i in idxs])
+        except Exception:  # noqa: BLE001 - token 过期：重取一次再发
+            state["creds"] = _bing_creds(opener)
+            return _bing_post(opener, state["creds"], [texts[i] for i in idxs])
+
+    return _run_batches(
+        texts, job, report, frac_from, frac_to,
+        chunks=_bing_chunks(texts),
+        workers=_BING_WORKERS,
+        label="必应翻译",
+        fetch=_fetch,
+        retry_429=True,
+    )
+
+
+def _mt_batch(texts: list[str], backend: dict, job: Job, report,
+              frac_from: float = 0.45, frac_to: float = 1.0):
+    if backend["kind"] == "google":
+        return _google_batch(texts, backend["opener"], job, report,
+                             frac_from, frac_to)
+    return _bing_batch(texts, backend, job, report, frac_from, frac_to)
+
+
+def _mt_translate(texts: list[str], params: dict, job: Job, report,
+                  frac_from: float = 0.45, frac_to: float = 1.0,
+                  backend: dict | None = None):
+    """机翻入口：Google 批量优先；中途被限流就自动改必应补翻。
+
+    返回 (译文, 没返回的下标, 是否熔断)。
     """
-    stop = threading.Event()
-    tripped = [False]        # 真熔断（finally 里的 stop.set 是给取消用的）
-    lock = threading.Lock()
-    streak = [0]
-    total = len(texts)
-
-    def _one(i: int) -> str:
-        if stop.is_set():
-            return ""
-        out = _google_one(texts[i], opener)
-        with lock:
-            if out:
-                streak[0] = 0
-            else:
-                streak[0] += 1
-                if streak[0] >= _GOOGLE_FAIL_STREAK:
-                    tripped[0] = True
-                    stop.set()
-        return out
-
-    with ThreadPoolExecutor(max_workers=8) as pool:
-        fut = [pool.submit(_one, i) for i in range(total)]
-    zh: list[str] = []
-    miss_idx: list[int] = []
-    try:
-        for i, f in enumerate(fut):
-            job.check()
-            out = f.result()
-            if not out:
-                miss_idx.append(i)
-                out = texts[i]
-            zh.append(out)
-            if total >= 200 and (i + 1) % 200 == 0 and i + 1 < total:
-                report("translate",
-                       _map("translate", frac_from + (frac_to - frac_from) * (i + 1) / total),
-                       f"快速模式：机翻 {i + 1}/{total} 条…")
-    finally:
-        stop.set()          # 用户取消时，排队中的任务立刻返回
-    return zh, miss_idx, tripped[0]
-
-
+    if backend is None:
+        backend = _mt_transport(params)
+    zh, miss, blocked = _mt_batch(texts, backend, job, report, frac_from, frac_to)
+    if backend["kind"] == "google" and (blocked or (miss and len(miss) * 5 > len(texts))):
+        fallback, _berr = _bing_transport(params)
+        if fallback is not None:
+            _log_mt(f"Google 批量中途失败（{len(miss)} 条没返回），"
+                    "已改用必应翻译补齐")
+            sub = [texts[i] for i in miss]
+            got, miss2, blocked2 = _bing_batch(
+                sub, fallback, job, report, frac_from, frac_to)
+            bad = set(miss2)
+            for k, i in enumerate(miss):
+                if k not in bad and got[k]:
+                    zh[i] = got[k]
+            miss = [miss[k] for k in miss2]
+            blocked = blocked2
+    return zh, miss, blocked
 
 
 def _fast_translate(video: Path, params: dict, job: Job, report) -> Path:
-    """快速模式翻译：引擎只跑 ASR（--no-separate），译文走 Google 机翻。"""
+    """快速模式翻译：引擎只跑 ASR（--no-separate），译文走免费机翻。
+
+    2026-12-05 客户报告（诊断报告-20261205-234141）：Google gtx 按出口 IP
+    限流（HTTP 429），2719 条逐条请求一条都翻不出来。现在：
+      · Google 改批量接口（一次最多 100 条），请求数从 2719 降到几十；
+      · Google 429 / 不通时自动改必应（国内可直连）；
+      · 两条路线的真实失败原因写进 logs/app-*.log，不再只有一句笼统提示。
+    """
     # 用户导入的字幕/视频旁的同名字幕优先；放好了引擎就会跳过识别
     if not _prepare_user_subtitle(video, params, job, report):
         params.pop("subtitle_file", None)
@@ -249,60 +617,59 @@ def _fast_translate(video: Path, params: dict, job: Job, report) -> Path:
     if not cues:
         raise RuntimeError("快速模式：识别结果为空，没法翻译")
     texts = [c[2] for c in cues]
-    opener, net_err = _google_transport(params)
-    if opener is None:
-        try:
-            import diag
-            diag.write(f"快速模式：Google 机翻不通（{net_err}）", "translate")
-        except Exception:  # noqa: BLE001 - 日志写不了不影响报错
-            pass
-        raise RuntimeError(
-            "快速模式：连不上 Google 机翻，没法开始翻译。\n"
-            f"（{net_err}）\n"
-            "快速模式的翻译走 Google 机翻，需要能访问 Google 的网络。"
-            "请在「设置 → 网络代理」里填可用的代理（或点「检测代理」自动查找），"
-            "也可以把翻译模式改成「标准模式」。")
+    try:
+        backend = _mt_transport(params)
+    except RuntimeError as e:
+        _log_mt(f"快速模式：{e}")
+        raise
     report("translate", _map("translate", 0.45),
-           f"快速模式：Google 机翻 {len(texts)} 条（不做 AI 纠错）…")
-    zh, miss_idx, blocked = _google_batch(texts, opener, job, report)
+           f"快速模式：{backend['label']} {len(texts)} 条（不做 AI 纠错）…")
+    zh, miss_idx, blocked = _mt_translate(texts, params, job, report,
+                                          backend=backend)
     if blocked:
         raise RuntimeError(
-            "快速模式：Google 机翻连续失败，已停下来（继续只会一条条等超时）。\n"
-            "请检查网络代理是否真能访问 Google，或把翻译模式改成「标准模式」。")
-    # 第一遍漏掉的再补一遍：Google 偶尔限流/慢，第二遍多半能回来；
-    # 否则那几行会保留英文，用户看到「有的没翻译」还以为是 Qwen 的问题。
-    # 但漏掉一半以上就不重试 —— 再跑一遍等于把等待时间翻倍。
+            f"快速模式：{backend['label']}连续失败，已停下来"
+            "（出口被限流时继续发只会更糟）。\n"
+            "如果日志里是「HTTP 429」，说明代理的出口 IP 被 Google 限流了："
+            "在代理软件里换一个节点（出口 IP 变了就恢复），"
+            "或者把翻译模式改成「标准模式」。")
+    # 第一遍漏掉的再补一遍；漏掉一半以上就不重试（等于把等待时间翻倍）。
     miss = len(miss_idx)
     if miss and miss <= len(texts) // 2:
         report("translate", None, f"（{miss} 条机翻没返回，正在重试…）")
         time.sleep(1.0)
-        retry, still_idx, blocked2 = _google_batch(
-            [texts[i] for i in miss_idx], opener, job, report,
-            frac_from=1.0, frac_to=1.0)
+        try:
+            retry, still_idx, blocked2 = _mt_translate(
+                [texts[i] for i in miss_idx], params, job, report,
+                frac_from=1.0, frac_to=1.0)
+        except RuntimeError:
+            retry, still_idx, blocked2 = [], list(range(miss)), False
         if blocked2:
             raise RuntimeError(
-                "快速模式：Google 机翻连续失败，已停下来（继续只会一条条等超时）。\n"
-                "请检查网络代理是否真能访问 Google，或把翻译模式改成「标准模式」。")
+                "快速模式：机翻连续失败，已停下来。\n"
+                "请检查网络代理（若是 HTTP 429 请换代理节点），"
+                "或把翻译模式改成「标准模式」。")
         for i, got in zip(miss_idx, retry):
             if got:
                 zh[i] = got
         miss = len(still_idx)
-    # 大半都失败 = 网络根本连不上 Google（国内不开代理就是这样），这时「保留原文」
-    # 等于交出一份外语字幕，而界面还写着「翻译完成」—— 客户 2026-11-01 报的
-    # 「日译中出来两份日语」在快速模式下就是这个形状（双语把同一句原文叠了两行）。
-    # 宁可报错让用户去开代理 / 换标准模式，也别把原文当成品往下烧。
+    # 大半都失败 = 网络根本连不上机翻，这时「保留原文」等于交出一份外语字幕，
+    # 而界面还写着「翻译完成」—— 客户 2026-11-01 报的「日译中出来两份日语」
+    # 在快速模式下就是这个形状。宁可报错让用户去换节点 / 换标准模式。
     if miss > len(texts) // 2:
         raise RuntimeError(
-            f"快速模式：Google 机翻大部分失败（{miss}/{len(texts)} 条没返回），"
+            f"快速模式：机翻大部分失败（{miss}/{len(texts)} 条没返回），"
             "继续下去只会得到一份没翻译的原文。\n"
-            "请检查设置里的网络代理，或把翻译模式改成「标准模式」再试。")
+            "详细原因见 logs\\app-*.log 里的 [translate] 行；"
+            "如果是 HTTP 429，请在代理软件里换一个节点，"
+            "或把翻译模式改成「标准模式」再试。")
     out = raw.parent / f"{video.stem}.srt"
     out.write_text(ytsub.to_srt([(s, e, t) for (s, e, _old), t in zip(cues, zh)]),
                    encoding="utf-8")
     if miss:
         report("translate", None, f"（{miss} 条机翻没返回，保留原文）")
     report("translate", _map("translate", 1.0),
-           "快速模式翻译完成（Google 机翻，术语可能不如 AI 纠错准）")
+           "快速模式翻译完成（免费机翻，术语可能不如 AI 纠错准）")
     return out
 
 
