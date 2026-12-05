@@ -1,7 +1,7 @@
 {
-  "version": "6.67",
-  "sha256": "7a0e5aa61db4d2c814fff276718129a77251b8f153f865cf4892f2bc25ffa5cf",
-  "notes": "语音克隆改为「可选下载」，放在 设置 → 配音 → 本地语音克隆，不再在一键初始化时下载；修好了中文数据目录下本机克隆装不上的问题；标题栏去掉标语。",
-  "published": "2026-11-25",
-  "url": "https://github.com/Ker0el/StarryVT/releases/latest/download/StarryVT-Setup_v6.67.exe"
+  "version": "6.68",
+  "sha256": "4f0994946b83307f1b4edd504af4499f933f49cd3f652117babc3ea90200be2b",
+  "notes": "快速模式：连不上 Google 机翻时几秒内报错并提示检查代理，不再卡几小时；Google 机翻改走设置里的代理（以前只认系统代理）；机翻过程显示进度，连续失败会自动停止。",
+  "published": "2026-12-05",
+  "url": "https://github.com/Ker0el/StarryVT/releases/latest/download/StarryVT-Setup_v6.68.exe"
 }

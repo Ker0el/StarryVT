@@ -134,20 +134,109 @@ def _is_fast(params: dict) -> bool:
     return str(params.get("mode") or "standard").strip().lower() == "fast"
 
 
-def _google_one(text: str, timeout: float = 12.0) -> str:
-    """单条 Google 机翻（gtx 非官方接口）。失败返回空串。"""
+#: 批量机翻：连续这么多条失败就收手。8 路并发下约 3 轮，线真正不通时
+#: 几十秒内结束；不会像 2026-12-05 那个客户一样空转几个小时。
+_GOOGLE_FAIL_STREAK = 24
+
+
+def _google_one(text: str, opener=None, timeout: float = 8.0) -> str:
+    """单条 Google 机翻（gtx 非官方接口）。失败返回空串。
+
+    opener 由 _google_transport 统一给出（走设置里探测到的代理）。
+    **不能**直接 urllib.request.urlopen：那只认 Windows 系统代理，
+    设置里填的代理不生效 —— 2026-12-05 快速模式卡死的直接原因。
+    """
     import urllib.parse
     import urllib.request
+    if opener is None:
+        # 显式空 ProxyHandler = 真直连，避免脏系统代理把请求打去 127.0.0.1（10061）
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     q = urllib.parse.quote(text.replace("\n", " "))
     url = f"{_GOOGLE_URL}?client=gtx&sl=auto&tl=zh-CN&dt=t&q={q}"
-    for attempt in range(4):
+    for attempt in range(2):
         try:
-            with urllib.request.urlopen(url, timeout=timeout) as r:
+            with opener.open(url, timeout=timeout) as r:
                 data = json.loads(r.read().decode("utf-8"))
             return "".join(seg[0] for seg in data[0] if seg and seg[0])
-        except Exception:  # noqa: BLE001 - 重试几次就放弃，原文兜底
-            time.sleep(0.4 * (attempt + 1))
+        except Exception:  # noqa: BLE001 - 重试一次就放弃，原文兜底
+            time.sleep(0.3 * (attempt + 1))
     return ""
+
+
+def _google_transport(params: dict):
+    """开工前先确认 Google 机翻能不能通。返回 (opener, 失败说明)。
+
+    2026-12-05 客户报障：快速模式「卡住」近 5 小时。2719 条每条撞满
+    4 次 × 12 秒超时，界面上只有一行不动的「Google 机翻 2719 条…」。
+    先发一条探测请求，几秒内就能把真实原因报出来（代理 / 网络），
+    而不是让几千条排队等超时。
+    """
+    probe = f"{_GOOGLE_URL}?client=gtx&sl=auto&tl=zh-CN&dt=t&q=hello"
+    routes: list[tuple[bool, str]] = []
+    proxy = mirrors.effective_proxy(params)
+    if proxy:
+        routes.append((False, f"代理 {proxy}"))
+    routes.append((True, "直连"))
+    tried: list[str] = []
+    for direct, label in routes:
+        op = mirrors.opener(params, direct=direct)
+        try:
+            with op.open(probe, timeout=6.0) as r:
+                json.loads(r.read().decode("utf-8"))
+            return op, ""
+        except Exception as e:  # noqa: BLE001 - 换下一条路线
+            tried.append(f"{label}：{type(e).__name__}: {e}")
+    return None, "；".join(tried)
+
+
+def _google_batch(texts: list[str], opener, job: Job, report,
+                  frac_from: float = 0.45, frac_to: float = 1.0):
+    """批量机翻。返回 (译文, 没返回的下标, 是否连续失败熔断)。
+
+    - 连续 _GOOGLE_FAIL_STREAK 条失败 → 立即收手，排队中的任务直接跳过；
+    - 每 200 条报一次进度，界面不会长时间停在同一个数上。
+    """
+    stop = threading.Event()
+    tripped = [False]        # 真熔断（finally 里的 stop.set 是给取消用的）
+    lock = threading.Lock()
+    streak = [0]
+    total = len(texts)
+
+    def _one(i: int) -> str:
+        if stop.is_set():
+            return ""
+        out = _google_one(texts[i], opener)
+        with lock:
+            if out:
+                streak[0] = 0
+            else:
+                streak[0] += 1
+                if streak[0] >= _GOOGLE_FAIL_STREAK:
+                    tripped[0] = True
+                    stop.set()
+        return out
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        fut = [pool.submit(_one, i) for i in range(total)]
+    zh: list[str] = []
+    miss_idx: list[int] = []
+    try:
+        for i, f in enumerate(fut):
+            job.check()
+            out = f.result()
+            if not out:
+                miss_idx.append(i)
+                out = texts[i]
+            zh.append(out)
+            if total >= 200 and (i + 1) % 200 == 0 and i + 1 < total:
+                report("translate",
+                       _map("translate", frac_from + (frac_to - frac_from) * (i + 1) / total),
+                       f"快速模式：机翻 {i + 1}/{total} 条…")
+    finally:
+        stop.set()          # 用户取消时，排队中的任务立刻返回
+    return zh, miss_idx, tripped[0]
+
+
 
 
 def _fast_translate(video: Path, params: dict, job: Job, report) -> Path:
@@ -160,35 +249,44 @@ def _fast_translate(video: Path, params: dict, job: Job, report) -> Path:
     if not cues:
         raise RuntimeError("快速模式：识别结果为空，没法翻译")
     texts = [c[2] for c in cues]
+    opener, net_err = _google_transport(params)
+    if opener is None:
+        try:
+            import diag
+            diag.write(f"快速模式：Google 机翻不通（{net_err}）", "translate")
+        except Exception:  # noqa: BLE001 - 日志写不了不影响报错
+            pass
+        raise RuntimeError(
+            "快速模式：连不上 Google 机翻，没法开始翻译。\n"
+            f"（{net_err}）\n"
+            "快速模式的翻译走 Google 机翻，需要能访问 Google 的网络。"
+            "请在「设置 → 网络代理」里填可用的代理（或点「检测代理」自动查找），"
+            "也可以把翻译模式改成「标准模式」。")
     report("translate", _map("translate", 0.45),
            f"快速模式：Google 机翻 {len(texts)} 条（不做 AI 纠错）…")
-    with ThreadPoolExecutor(max_workers=8) as pool:
-        fut = [pool.submit(_google_one, t) for t in texts]
-    zh: list[str] = []
-    miss_idx: list[int] = []
-    for i, f in enumerate(fut):
-        job.check()
-        out = f.result()
-        if not out:
-            miss_idx.append(i)
-            out = texts[i]
-        zh.append(out)
+    zh, miss_idx, blocked = _google_batch(texts, opener, job, report)
+    if blocked:
+        raise RuntimeError(
+            "快速模式：Google 机翻连续失败，已停下来（继续只会一条条等超时）。\n"
+            "请检查网络代理是否真能访问 Google，或把翻译模式改成「标准模式」。")
     # 第一遍漏掉的再补一遍：Google 偶尔限流/慢，第二遍多半能回来；
     # 否则那几行会保留英文，用户看到「有的没翻译」还以为是 Qwen 的问题。
-    if miss_idx:
-        report("translate", None, f"（{len(miss_idx)} 条机翻没返回，正在重试…）")
+    # 但漏掉一半以上就不重试 —— 再跑一遍等于把等待时间翻倍。
+    miss = len(miss_idx)
+    if miss and miss <= len(texts) // 2:
+        report("translate", None, f"（{miss} 条机翻没返回，正在重试…）")
         time.sleep(1.0)
-        with ThreadPoolExecutor(max_workers=4) as pool:
-            retry = list(pool.map(lambda i: _google_one(texts[i], timeout=15.0), miss_idx))
-        still = 0
+        retry, still_idx, blocked2 = _google_batch(
+            [texts[i] for i in miss_idx], opener, job, report,
+            frac_from=1.0, frac_to=1.0)
+        if blocked2:
+            raise RuntimeError(
+                "快速模式：Google 机翻连续失败，已停下来（继续只会一条条等超时）。\n"
+                "请检查网络代理是否真能访问 Google，或把翻译模式改成「标准模式」。")
         for i, got in zip(miss_idx, retry):
             if got:
                 zh[i] = got
-            else:
-                still += 1
-        miss = still
-    else:
-        miss = 0
+        miss = len(still_idx)
     # 大半都失败 = 网络根本连不上 Google（国内不开代理就是这样），这时「保留原文」
     # 等于交出一份外语字幕，而界面还写着「翻译完成」—— 客户 2026-11-01 报的
     # 「日译中出来两份日语」在快速模式下就是这个形状（双语把同一句原文叠了两行）。
